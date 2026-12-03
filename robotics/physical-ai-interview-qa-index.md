@@ -2,6 +2,12 @@
 
 这套笔记不是学习路线，而是面试问题与回答资料。建议先自己口述，再展开阅读原理和追问。
 
+如果对机器人状态、动作、Flow Matching、世界模型或控制频率缺少基础，请先阅读：
+
+**[从零理解Physical AI、VLA与世界模型：面试原理教材](physical-ai-vla-world-model-principles-for-beginners.md)**
+
+该文使用“机械臂把红色方块放进盒子”的同一个例子，从时间步、episode、坐标系和动作语义开始，逐步讲到VLA、行为克隆、Flow Matching、世界模型、MPC、仿真和实时部署。
+
 ## 1. 基础概念与机器人知识
 
 [Physical AI与机器人基础面试问答](physical-ai-interview-qa-foundations.md)
