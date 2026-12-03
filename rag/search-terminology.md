@@ -342,7 +342,151 @@ RAG 常按租户、权限、文档类型、版本、语言和时间过滤。过�
 
 权限应是硬约束，不能仅作为较低权重或交给大模型自行忽略。评估时要使用与生产相同的过滤选择率和分片布局。
 
-## 十二、混合检索：BM25 与向量为什么经常一起用
+## 十二、数据库怎样直接参与 RAG 检索
+
+数据库不只负责保存文档元数据。许多数据库自身就能执行全文检索、向量近邻搜索、结构化过滤和聚合，因此可以成为 RAG 的召回引擎。需要区分三件事：
+
+- 数据库产品：SQLite、PostgreSQL、MySQL、Elasticsearch/OpenSearch 等；
+- 数据库提供的索引或扩展：FTS5、GIN、FULLTEXT、pgvector、HNSW、IVFFlat 等；
+- 检索与排序方法：布尔匹配、BM25、`ts_rank`、精确 KNN、ANN 等。
+
+所以“用 FTS5 建库”更准确的说法是：**在 SQLite 数据库中创建 FTS5 虚拟表，由 FTS5 对指定文本列分词并维护全文索引，查询时用 `MATCH` 找候选，并可用内置 `bm25()` 排序。**
+
+### 1. SQLite FTS5 是什么
+
+FTS5（Full-Text Search 5）是 SQLite 的全文检索虚拟表模块。Virtual Table（虚拟表）在 SQL 层看起来像表，但读写和查询行为由模块实现。创建 FTS5 表后，SQLite 会为其中的文本维护全文索引。
+
+```sql
+CREATE VIRTUAL TABLE chunks_fts USING fts5(
+    chunk_id UNINDEXED,
+    title,
+    content,
+    tokenize = 'unicode61'
+);
+
+INSERT INTO chunks_fts(chunk_id, title, content)
+VALUES
+  ('D1', '差旅制度', '因公出差的报销应在费用发生后30天内提交。'),
+  ('D2', '差旅制度', '差旅报销延期须经直属主管批准。');
+
+SELECT
+    chunk_id,
+    title,
+    content,
+    bm25(chunks_fts, 0.0, 5.0, 1.0) AS score
+FROM chunks_fts
+WHERE chunks_fts MATCH '出差 AND 报销'
+ORDER BY score
+LIMIT 10;
+```
+
+`UNINDEXED` 表示该列随行保存但不进入全文索引，适合稳定 ID。`bm25(chunks_fts, 0.0, 5.0, 1.0)` 后面的数字依次是各列权重，这里不给 `chunk_id` 词项贡献，并提高标题权重。
+
+FTS5 有一个实现差异必须单独记住：它的 `bm25()` 为方便默认升序排序，将通常的 BM25 结果乘以 `-1`。因此在 FTS5 中一般直接 `ORDER BY bm25(table)`，**数值更小、更负的结果排在前面**。这与不少“分数越大越相关”的搜索 API 相反，不能把不同系统的原始分直接合并。
+
+FTS5 支持词项、短语、前缀、`AND`、`OR`、`NOT`、`NEAR`、高亮和摘要片段等能力。内置 tokenizer 包括默认的 `unicode61`、面向 ASCII 的 `ascii`、主要用于英文词干化的 `porter` 以及按连续三个字符切分的 `trigram`。`trigram` 可支持一般子串搜索，但少于三个 Unicode 字符的全文查询存在限制，索引体积也需要实测。
+
+### 2. FTS5 处理中文时的边界
+
+NaN
+
+- 写入前先用中文分词器处理，并把分词结果写入专门索引列；
+- 为 FTS5 注册自定义 tokenizer；
+- 用 `trigram` 做子串召回，再评估索引体积、短查询和误召回；
+- 对错误码、料号等字段保留精确列或额外 n-gram 方案；
+- 使用已经具备成熟中文 analyzer 的搜索引擎。
+
+若把预分词文本写进索引，应同时保存原文，最终引用和生成上下文必须回到原文，不能把带空格的索引文本当成展示内容。
+
+### 3. FTS5 表与业务表怎样关联
+
+最简单的 FTS5 表会自己保存正文。数据量增大或正文已在普通表中时，还可以使用 external-content（外部内容）或 contentless（无内容）模式，减少重复存储。但外部内容表不会神奇地自动保持一致：应用、触发器或重建流程必须保证业务表和 FTS 索引同步。更新遗漏会产生“数据库里有正文，全文检索却找不到”或返回陈旧结果的问题。
+
+一个适合小型、本地或单机 RAG 的结构可以是：
+
+```text
+SQLite 普通表 chunks
+  ├─ chunk_id、document_id、version
+  ├─ 原文、标题、来源位置
+  ├─ 权限、状态、时间等结构化字段
+  └─ embedding（可存储，但是否能高效检索取决于向量扩展）
+
+SQLite FTS5 虚拟表 chunks_fts
+  └─ chunk_id + 可检索标题/正文 -> 全文倒排索引
+```
+
+查询时先用普通 SQL 限定有效文档和权限，再由 FTS5 召回词法候选；也可以分别获得 FTS5 和向量候选，在应用层去重、融合并重排。
+
+### 4. 关系数据库也可以执行全文检索
+
+**PostgreSQL 全文检索。** PostgreSQL 可把文本解析成 `tsvector`，把查询表达为 `tsquery`，使用 `@@` 判断匹配，并用 `ts_rank` 或 `ts_rank_cd` 排序。官方文档推荐 GIN 作为常见全文检索索引类型。它的内置排名函数不是简单等同于 BM25；不要把所有数据库的全文相关性分统称为 BM25。
+
+```sql
+CREATE INDEX chunks_fts_idx
+ON chunks USING GIN (to_tsvector('simple', title || ' ' || content));
+
+SELECT id, ts_rank(
+  to_tsvector('simple', title || ' ' || content),
+  plainto_tsquery('simple', '出差 报销')
+) AS rank
+FROM chunks
+WHERE to_tsvector('simple', title || ' ' || content)
+      @@ plainto_tsquery('simple', '出差 报销')
+ORDER BY rank DESC;
+```
+
+`simple` 配置不会自动提供高质量中文分词。生产方案仍要验证中文 parser、扩展或预分词策略，并让索引表达式与查询表达式保持一致。
+
+**MySQL FULLTEXT。** InnoDB 可在 `CHAR`、`VARCHAR`、`TEXT` 列上建立 `FULLTEXT` 索引，通过 `MATCH(...) AGAINST(...)` 执行自然语言或布尔全文查询。它适合已有 MySQL 数据上的基础全文检索，但 tokenizer、停用词、最小词长、中文 n-gram 配置和排名行为都需按版本与部署核实。
+
+### 5. PostgreSQL 加 pgvector：同一个数据库做结构化、全文和向量检索
+
+NaN
+
+- 业务字段与权限；
+- 原文和 `tsvector` 全文检索表示；
+- embedding 向量；
+- 文档版本和引用位置。
+
+```sql
+SELECT id, content, embedding <=> :query_vector AS cosine_distance
+FROM chunks
+WHERE tenant_id = :tenant_id AND is_active = true
+ORDER BY embedding <=> :query_vector
+LIMIT 20;
+```
+
+NaN
+
+词法候选与向量候选可以用两个 CTE 分别查询，在 SQL 或应用层做 RRF；也可以先扩大候选，再用重排器处理。无论在哪里融合，都要保留每路原始名次和稳定 chunk ID。
+
+### 6. 搜索引擎、向量数据库与关系数据库的角色
+
+| 方案 | 能参与的检索 | 适合场景 | 主要边界 |
+| --- | --- | --- | --- |
+| SQLite + FTS5 | 本地全文检索、结构化 SQL | 单机应用、桌面端、离线知识库、原型和中小数据 | 并发与分布式能力有限；中文 tokenizer、向量扩展和索引同步需自行设计 |
+| PostgreSQL | 结构化过滤、全文检索、事务与聚合 | 权限、版本、业务数据和文本需要强一致管理 | 内置全文排名不等于 BM25；中文配置要验证 |
+| PostgreSQL + pgvector | 上述能力加精确 KNN、HNSW、IVFFlat | 希望在一个数据库内完成过滤、文本与向量候选 | 大规模专用检索性能、ANN 过滤和参数仍需压测 |
+| MySQL FULLTEXT | 结构化 SQL 加全文检索 | 数据原本就在 MySQL，搜索需求相对基础 | 分词、排名和高级混合检索能力需按需求验证 |
+| Elasticsearch/OpenSearch | 成熟全文检索、BM25、字段分析、过滤、向量与混合检索 | 大规模搜索、复杂 analyzer、多字段相关性和分布式服务 | 运维复杂度、资源成本、分片统计与一致性设计 |
+| 专用向量数据库 | 稠密/稀疏向量、ANN、元数据过滤，部分产品支持全文/混合 | 大规模语义检索和向量生命周期管理 | 产品能力差异很大；业务事务、全文质量和过滤语义不能想当然 |
+
+NaN
+
+### 7. 数据库还可以作为结构化检索路线
+
+数据库参与 RAG 不只意味着全文或向量搜索。对于“2026年各部门报销总额”“哪些制度仍在有效期”“版本号最大的产品手册”等问题，SQL 的过滤、连接、排序和聚合比相似度检索更可靠。典型流程是：
+
+1. 用查询路由判断问题需要文本证据、结构化计算还是两者；
+2. 用全文/向量检索定位相关文档、表或字段；
+3. 在授权范围内执行确定性 SQL；
+4. 将结果、查询条件、数据版本和必要原文一起交给生成模型；
+5. 答案引用可核验的数据行或文档区间。
+
+NaN
+
+
+## 十三、混合检索：BM25 与向量为什么经常一起用
 
 BM25 擅长精确词项，稠密向量擅长语义改写。混合检索（Hybrid Search）把多路候选合并，以降低单一路线的盲区。
 
@@ -388,7 +532,7 @@ RRF 的优点是无需让 BM25 和向量分数处于同一尺度；局限是丢�
 
 这些参数即使都叫 `top_k`，含义也不同。
 
-## 十三、召回、粗排、重排和证据选择
+## 十四、召回、粗排、重排和证据选择
 
 ### 1. 召回（Retrieval/Recall Stage）
 
@@ -408,7 +552,7 @@ Cross-Encoder 重排器把“查询 + 每个候选正文”一起输入模型，
 
 单条相关性排序不保证回答完整。问题“提交期限是多少，延期由谁批准？”至少需要 D1 与 D2。前几名若全是 D1 的重复表述，仍然缺少审批证据。因此还要做去重、子问题覆盖、父子块扩展、邻句补全和 token 预算控制。MMR可用于平衡相关性与结果间重复度，但不等价于对明确子问题做证据覆盖检查。
 
-## 十四、容易混淆的术语对照
+## 十五、容易混淆的术语对照
 
 | 容易混淆的说法 | 更准确的解释 |
 | --- | --- |
@@ -425,7 +569,7 @@ Cross-Encoder 重排器把“查询 + 每个候选正文”一起输入模型，
 | Rerank能修复所有召回问题 | 重排只能处理已有候选，不能恢复未召回证据。 |
 | Top K只有一个 | 索引探索、单路召回、融合、重排和最终上下文各有自己的K。 |
 
-## 十五、RAG 中怎样选择检索路线
+## 十六、RAG 中怎样选择检索路线
 
 | 查询特征 | 优先路线 | 原因与提醒 |
 | --- | --- | --- |
@@ -441,7 +585,7 @@ Cross-Encoder 重排器把“查询 + 每个候选正文”一起输入模型，
 
 这不是固定处方。数据量、更新频率、过滤选择率、硬件、并发、延迟目标和证据类型都可能改变选择。
 
-## 十六、评估：不要只看“最终回答感觉不错”
+## 十七、评估：不要只看“最终回答感觉不错”
 
 ### 1. 建立可追踪的标注
 
@@ -496,7 +640,7 @@ flowchart TD
 
 应记录每次查询的分析 token、过滤条件、每路候选 ID/分数/名次、融合结果、重排分、最终上下文和引用。否则“调大 Top K”很容易暂时掩盖真正问题。
 
-## 十七、落地检查清单
+## 十八、落地检查清单
 
 ### 数据与索引
 
@@ -523,17 +667,22 @@ flowchart TD
 - 最终是否按子问题检查证据覆盖，而不只是取最高分？
 - 引用能否回到真实原文和版本？证据不足时能否拒答？
 
-## 十八、一分钟口述版
+## 十九、一分钟口述版
 
 > RAG检索可以分成表示、索引、候选搜索和排序几层。全文检索是一类对文本内容建立索引并按词项查询的能力，倒排索引把“文档有哪些词”反转成“每个词出现在哪些文档”。BM25通常在倒排索引候选上，根据词项稀有度、词频饱和和文档长度给文本排序。向量检索则先用embedding把查询和文档映射到向量空间，再按点积、余弦或L2找近邻。小库可以做精确KNN，大库常用ANN，以少量近似误差换速度；HNSW是图索引，IVF先查相关聚类桶，PQ负责向量压缩，它们都是ANN的实现或组件。实际RAG常把BM25与向量候选做混合检索，再融合和重排。评估时要把embedding误差、ANN近似损失、过滤、融合窗口和最终证据覆盖分开，否则只看最终答案无法定位问题。
 
-## 十九、参考资料
+## 二十、参考资料
 
 - [Introduction to Information Retrieval：倒排索引与 Boolean Retrieval](https://nlp.stanford.edu/IR-book/html/htmledition/boolean-retrieval-1.html)
 - [Introduction to Information Retrieval：位置索引](https://nlp.stanford.edu/IR-book/html/htmledition/positional-indexes-1.html)
 - [Introduction to Information Retrieval：高效评分与排序](https://nlp.stanford.edu/IR-book/html/htmledition/efficient-scoring-and-ranking-1.html)
 - [Lucene BM25Similarity API](https://lucene.apache.org/core/9_12_1/core/org/apache/lucene/search/similarities/BM25Similarity.html)
 - [Elastic：How full-text search works](https://www.elastic.co/docs/solutions/search/full-text/how-full-text-works)
+- [SQLite FTS5 Extension](https://www.sqlite.org/fts5.html)
+- [PostgreSQL：Controlling Text Search](https://www.postgresql.org/docs/current/textsearch-controls.html)
+- [PostgreSQL：Preferred Index Types for Text Search](https://www.postgresql.org/docs/current/textsearch-indexes.html)
+- [pgvector 官方仓库](https://github.com/pgvector/pgvector)
+- [MySQL：InnoDB Full-Text Indexes](https://dev.mysql.com/doc/refman/8.4/en/innodb-fulltext-index.html)
 - [HNSW 原论文](https://arxiv.org/abs/1603.09320)
 - [Faiss indexes](https://github.com/facebookresearch/faiss/wiki/Faiss-indexes)
 - [Faiss：Guidelines to choose an index](https://github.com/facebookresearch/faiss/wiki/Guidelines-to-choose-an-index)
