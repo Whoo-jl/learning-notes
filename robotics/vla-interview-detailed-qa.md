@@ -1,5 +1,7 @@
 # VLA模型、数据与训练详细面试问答
 
+> 如果尚不熟悉时间步、episode、状态、动作、条件概率、行为克隆和Flow Matching，请先阅读[从零原理教材](physical-ai-vla-world-model-principles-for-beginners.md)，再使用本文练习面试回答。
+
 ## 1. 请完整描述一个VLA的训练和推理流程
 
 ### 推荐回答
