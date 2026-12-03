@@ -1,5 +1,7 @@
 # 机器人世界模型详细面试问答
 
+> 如果尚不熟悉Policy、MDP/POMDP、潜在状态和MPC，请先阅读[从零原理教材](physical-ai-vla-world-model-principles-for-beginners.md)，其中使用抓取任务逐步解释公式中的每个变量。
+
 ## 1. 什么是世界模型？
 
 ### 推荐回答
