@@ -1,5 +1,7 @@
 # Physical AI数据、仿真、部署与系统设计详细面试问答
 
+> 本文用于练习面试表达。数据字段、坐标系、仿真层级、同步/异步和安全层的从零解释，详见[从零原理教材](physical-ai-vla-world-model-principles-for-beginners.md)。
+
 ## 1. 如果让你为一个新机械臂采集VLA数据，你怎么做？
 
 ### 推荐回答
